@@ -14,6 +14,7 @@ This architecture mirrors the foundational design of OpenAI's original DALL·E.
 - [System Architecture](#system-architecture)
 - [Key Engineering Decisions](#key-engineering-decisions)
 - [Results](#results)
+- [Compressing the Mini-GPT](#compressing-the-mini-gpt)
 - [Failure Analysis & Limitations](#failure-analysis--limitations)
 - [Future Directions](#future-directions)
 - [Setup & Reproduction](#setup--reproduction)
@@ -61,7 +62,7 @@ Transposed Conv Decoder  →  Reconstructed Image [3, 64, 64]
 | Codebook Loss | Pulls dictionary vectors toward encoder outputs |
 | Commitment Loss | Prevents encoder outputs from drifting erratically |
 
-**EMA Codebook Updates** replace standard gradient-descent optimization of the dictionary. The codebook is updated as an online K-Means clustering problem using an Exponential Moving Average (decay = 0.99) with Laplace smoothing. This completely eliminates dead codes and codebook collapse.
+**EMA Codebook Updates** replace standard gradient-descent optimization of the dictionary. The codebook is updated as an online K-Means clustering problem using an Exponential Moving Average (decay = 0.99) with Laplace smoothing. This prevents codebook collapse, though about 4% of the codes still end up unused.
 
 ---
 
@@ -106,7 +107,7 @@ During the forward pass, this evaluates to `quantized` as expected. During the b
 
 Early training with the Adam optimizer resulted in immediate codebook collapse. Momentum-based updates violently shift active vectors while unused vectors receive no gradients and become permanently stranded. The fix: remove the optimizer from codebook updates entirely and replace it with EMA + Laplace smoothing.
 
-**Result: 512/512 active codebook vectors across all training runs.**
+**Result: 491/512 codebook vectors are used in the final model.**
 
 ### 8×8 Latent Grid
 
@@ -143,13 +144,13 @@ base_model = model.module if hasattr(model, 'module') else model
 
 **Reconstruction & VQ Codebook loss curves:**
 
-![Reconstruction Loss](assests/vqvae_loss_curves.png)
+![Reconstruction Loss](images/vqvae_loss_curves.png)
 
 > The reconstruction MSE (left) decays sharply and reaches **0.0566** after 25 epochs. The VQ Codebook loss (right) rises slightly in the first epochs (0.037 → ~0.055) and then stays flat. A flat, small VQ loss means the EMA-updated codebook is tracking the encoder outputs. (An earlier run showed this loss growing from 0.34 to ~20; that was a bug, not healthy spreading: under `nn.DataParallel` the EMA buffers were re-assigned instead of updated in-place, so the codebook never trained. See the fix in `VectorQuantizerEMA.forward`.)
 
 **Codebook utilization histogram (final epoch):**
 
-![Codebook Histogram](assests/codebook_histogram.png)
+![Codebook Histogram](images/codebook_histogram.png)
 
 > Most of the 512 codes are used; a few indices (mostly in the 440–510 range) are unused or nearly unused, so about 4% of the codebook is effectively dead. The distribution is clearly non-uniform: a handful of codes are used far more often than the rest, which likely correspond to common patches such as background and skin tones. Dead-code reset was not implemented, so these entries stay unused.
 
@@ -159,24 +160,63 @@ base_model = model.module if hasattr(model, 'module') else model
 |--------|-------|
 | Final Cross-Entropy Loss | **3.5011** |
 | Random-Guess Baseline | 6.24 (= −ln(1/512)) |
-| Effective Vocabulary at Inference | ~23 likely tokens per step |
+| Effective Vocabulary at Inference | ~33 likely tokens per step (e^3.5011) |
 | Training Epochs | 10 |
 
 A loss of 3.5011 against a random baseline of 6.24 demonstrates the Transformer successfully learned the spatial grammar of human faces — understanding that hair tokens appear at the edges of the sequence, and eye/nose/mouth tokens cluster in the center.
 
-**Mini-GPT training log (epoch-by-epoch convergence):**
+**Mini-GPT training log** (from an earlier run, before I fixed the codebook bug, so it ends at 3.1491 and not 3.5011):
 
-![GPT Training Log](assests/GPT_Transfomer_Training_Loop.png)
+![GPT Training Log](images/gpt_training_log.png)
 
 ### Generated Faces
 
 The system generates structurally coherent faces with correct bilateral symmetry, accurate relative placement of eyes, nose, and mouth, and separated foreground/background regions — purely from autoregressive prediction of 64 integers.
 
-![Generated Faces](assests/ai_imagined_faces.png)
+![Generated Faces](images/ai_imagined_faces.png)
 
 > 16 entirely novel faces autoregressively hallucinated from a single SOS token. The model successfully learned bilateral facial symmetry, correct relative positioning of eyes/nose/mouth, coherent hair and skin color regions, and foreground/background separation — using only a sequence of 64 discrete integers. No face in this grid exists in the CelebA dataset.
 
 *The painterly softness is a mathematically expected consequence of MSE optimization — see [Failure Analysis](#failure-analysis--limitations) below.*
+
+---
+
+## Compressing the Mini-GPT
+
+I wanted to see how much smaller I can make the Mini-GPT before its predictions get worse.
+
+**This is a retrained model.** I did not save the original Mini-GPT, so this is not the model behind the 3.5011 result above. I trained the same model again with the same settings (10 epochs), but on my Mac's GPU in full precision, and I kept 10% of the faces (20,259) out of training. The retrained model gets a cross-entropy of 3.4274 on the training faces and 3.4820 on the held-out faces.
+
+What I tried:
+
+- **INT8:** store the weights of the `nn.Linear` layers in 1 byte instead of 4 (PyTorch dynamic quantization).
+- **Pruning:** set the smallest 30% or 50% of the Linear weights to zero.
+- **Fine-tuning (ft):** 100 more training steps after pruning (about 1/7 of an epoch), keeping the pruned weights at zero. I gave the baseline the same 100 steps so the comparison is fair.
+
+| Model | Parameters | Non-zero | Size (MB) | CPU latency (ms) | Held-out cross-entropy |
+|---|---|---|---|---|---|
+| Baseline | 5.02M | 5.02M | 20.09 | 28.9 | 3.4819 |
+| Baseline + ft | 5.02M | 5.02M | 20.09 | 28.7 | 3.4724 |
+| INT8 | 5.02M | 4.97M | 10.27 | 105.2 | 3.4821 |
+| Prune 30% | 5.02M | 3.92M | 20.09 | 27.1 | 3.4885 |
+| Prune 30% + ft | 5.02M | 3.92M | 20.09 | 27.7 | 3.4753 |
+| Prune 50% | 5.02M | 3.18M | 20.09 | 27.9 | 3.5511 |
+| Prune 50% + ft | 5.02M | 3.18M | 20.09 | 28.2 | 3.4922 |
+
+Latency is the average time for one forward pass on 16 sequences, using one CPU thread on an Apple M1. The cross-entropy in the table uses 5,000 of the held-out faces.
+
+![Cross-entropy vs model size](images/compression_plot.png)
+
+**What worked:** INT8 cut the file size almost in half and the cross-entropy barely changed. Pruning 30% of the Linear weights also cost very little.
+
+**What did not:** INT8 was about 3.6 times slower on my Mac. It may behave differently on another CPU, but I have not tested that. Pruning did not make the file smaller or the model faster, because the zeros are still stored and multiplied like any other number. Fine-tuning helped the pruned models, but the baseline with the same extra steps was still the best, so pruning itself did not improve anything.
+
+**Limitations:**
+
+- INT8 only covers the feed-forward and output layers, about 65% of the parameters. PyTorch's `nn.MultiheadAttention` is not converted by dynamic quantization, so the attention weights stay in 32-bit. Pruning also skips the query, key and value weights.
+- The VQ-VAE was trained on all the faces, including the held-out ones. Only the Mini-GPT has not seen them.
+
+To run it: `python train_gpt.py` trains the model, and `python compress.py` makes the numbers and the plot.
 
 ---
 
@@ -206,36 +246,37 @@ Individual hair strands, freckles, and specular eye highlights are averaged out 
 
 ## Setup & Reproduction
 
-**Prerequisites**
-```bash
-pip install torch torchvision numpy matplotlib
+```
+train_vqvae.py    VQ-VAE training, token extraction, first Mini-GPT and face generation (Kaggle)
+train_gpt.py      retrains the Mini-GPT with a held-out set
+compress.py       INT8 and pruning experiment
+data/             8x8 token latents and the train/held-out split
+models/           trained VQ-VAE and Mini-GPT weights
+images/           plots and samples used in this README
+docs/             longer write-up (PDF)
 ```
 
-**Assets**
+Install the packages:
 
-Place the following files in an `assets/` directory at the repo root for the README images to render correctly:
+```bash
+pip install -r requirements.txt
+```
 
-| File | Description |
-|------|-------------|
-| `assets/vqvae_loss_curves.png` | Reconstruction + VQ codebook loss curves |
-| `assets/codebook_histogram.png` | Codebook utilization histogram |
-| `assets/gpt_training_log.png` | Mini-GPT epoch-by-epoch training log |
-| `assets/ai_imagined_faces.png` | Grid of autoregressively generated faces |
+`train_vqvae.py` was written as a Kaggle notebook. To run it, attach the [CelebA dataset](https://www.kaggle.com/datasets/jessicali9530/celeba-dataset) to a Kaggle GPU notebook. I used two T4 GPUs. It trains the VQ-VAE for 25 epochs, saves the tokens, trains the Mini-GPT for 10 epochs and generates faces.
 
-**Dataset**
+The other two scripts only need the files in this repo, so CelebA is not required:
 
-Download [CelebA](http://mmlab.ie.cuhk.edu.hk/projects/CelebA.html) and place it in `data/celeba/`. The pipeline applies automatic center-cropping (178px), resizing (64×64), and normalization to [−1, 1] internally.
+```bash
+python train_gpt.py    # needs an NVIDIA or Apple GPU, overwrites models/mini_gpt.pth
+python compress.py     # about 8 minutes on my M1
+```
 
-**Training**
+---
 
-The full pipeline is provided in `vqvae_gpt_celeba.ipynb`. Open in Jupyter or Colab and run sequentially:
+## Documentation
 
-1. **Phase 1** — Train the VQ-VAE (recommended: dual T4 GPUs, ~25 epochs)
-2. **Extraction** — Run the frozen VQ-VAE over the full dataset to generate `celeba_8x8_latents.npy`
-3. **Phase 2** — Train the Mini-GPT on the extracted token sequences (~10 epochs)
-4. **Inference** — Autoregressively generate novel faces using temperature sampling
+There is a longer write-up in [docs/Documentation.pdf](docs/Documentation.pdf). It was written before the codebook fix, so some numbers in it are old (100% codebook use, GPT loss 3.14). The results in this README are the current ones.
 
-> The pipeline includes automatic mixed-precision, multi-GPU support, and explicit CUDA cache clearing at the start of each training cell to prevent OOM crashes from zombie memory in interactive environments.
-
+---
 
 **Author:** Vishal | IIT Kharagpur
